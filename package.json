@@ -32,6 +32,7 @@
     "install:plugins": "node scripts/install-plugins.mjs",
     "clone-deploy": "node scripts/deploy.mjs",
     "pnpm-deploy": "node scripts/pnpm-deploy.mjs",
+    "detach-links": "node scripts/detach-checkout-links.mjs",
     "typecheck": "tsc -b tsconfig.host.json && tsc -b tsconfig.client.json",
     "test": "vitest run",
     "check:parity": "node scripts/check-replacement-parity.mjs",
