@@ -3,8 +3,10 @@
  * Deploy one workspace package into a standalone, self-contained directory
  * using pnpm's own builtin `pnpm deploy` — no git clone, no rebuild, no
  * network. Every dependency is a real file (hard-linked from the local
- * content-addressable store), not a symlink back into this checkout, so
- * editing source here afterward cannot affect a directory this produced.
+ * content-addressable store, or copied by the detach step described under
+ * "Detaching from this checkout" below), not a symlink back into this
+ * checkout, so editing source here afterward cannot affect a directory this
+ * produced.
  *
  * Why `--legacy`: pnpm 10+'s default (non-legacy) deploy implementation
  * requires `injectWorkspacePackages: true` in pnpm-workspace.yaml, and even
@@ -98,19 +100,33 @@
  * true`, annotated "patched by dsh-plugins-bundle-workspace-git", with the
  * replacement `workspace-enhanced` row present) — not just "didn't crash".
  *
- * One residual, low-risk artifact: pnpm's own virtual store keeps one
- * internal self-referential symlink (`node_modules/.pnpm/node_modules/
- * <deployed-pkg-name>`) pointing back at this checkout for the deployed
- * package itself — never traversed by anything that actually runs (the
- * deployed package's real, loaded content is the plain top-level files
- * `pnpm deploy` already wrote), so it does not reintroduce the dev-source
- * coupling this script exists to remove.
+ * Detaching from this checkout: `pnpm deploy` writes a `workspace:` dependency
+ * on a vendor library (`@deepseek-ai/cosmokit`, `@deepseek-ai/schemastery`, a
+ * few optional native packages) as a symlink straight back into
+ * `packages/_vendor/deepseek-harness/vendor/`, and fills pnpm's hoist
+ * directory (`node_modules/.pnpm/node_modules/`) with links to this repo's own
+ * packages. At vendor pin dsh-v0.2.3-alpha.3 that is 265 links in a deployed
+ * engine — not "one residual self-reference", as this header and DEPLOYMENT.md
+ * both used to say. The two `workspace:` links are load-bearing: nearly every
+ * vendor package imports schemastery, so an engine carrying them cannot boot
+ * once this checkout is moved, deleted or put on another vendor pin, which is
+ * exactly the coupling this script exists to remove.
+ *
+ * `detachCheckoutLinks` (scripts/detach-checkout-links.mjs, also runnable on
+ * its own against an existing deployment) therefore runs right after
+ * `pnpm deploy` and before the boot probe: it copies each such target once as
+ * real files, points every other link at that one copy (one module instance,
+ * as before — not one per link), and drops hoist links nothing depends on. The
+ * boot probe then proves the detached tree still starts, and a final scan
+ * before promotion refuses to install a deployment that still reaches back
+ * into this checkout.
  */
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
+import { detachCheckoutLinks, scanLinks } from './detach-checkout-links.mjs'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -223,6 +239,30 @@ function runDeploy() {
 }
 
 /**
+ * Replace every link in the staged tree that points into this checkout (see
+ * the header's "Detaching from this checkout"). A directory this cannot fully
+ * detach is not promoted: installing it would give a deployment that looks
+ * standalone and is not.
+ */
+function detachStaging() {
+  const result = detachCheckoutLinks({ root: target, repoRoot: REPO_ROOT, log: (line) => console.log(`pnpm-deploy: ${line}`) })
+  console.log(
+    `pnpm-deploy: detached from checkout: copied ${result.copied.length} package(s), `
+    + `relinked ${result.relinked}, removed ${result.removed} unused or dangling link(s)`,
+  )
+  for (const warning of result.warnings) console.warn(`pnpm-deploy: warning: ${warning}`)
+  assertDetached(result.unhandled.length)
+}
+
+/** Refuse to proceed while anything in the staged tree still reaches into this checkout. */
+function assertDetached(knownUnhandled = 0) {
+  const { intoCheckout } = scanLinks(target, REPO_ROOT)
+  if (intoCheckout.length === 0 && knownUnhandled === 0) return
+  for (const link of intoCheckout.slice(0, 10)) console.error(`  still linked: ${link.path} -> ${link.target}`)
+  abandonStaging(`${intoCheckout.length} link(s) in the deployment still point into ${REPO_ROOT}`)
+}
+
+/**
  * Directly imports `pkgName` from inside `target/lib` (a real file next to
  * `bin.js`, so bare-specifier resolution walks `target`'s own node_modules
  * tree exactly as `bin.js` itself would) purely to surface the real
@@ -331,9 +371,17 @@ async function bootProbe() {
         return
       }
       const missing = extractMissing()
-      resolvePromise({ ok: false, missing })
+      resolvePromise({ ok: false, missing, output: combined })
     }
+    // The outcome a terminal line already decided, so that the `exit` the kill
+    // below provokes cannot overwrite it. Without this, a boot that printed
+    // `dsh web: http` and then died promptly on SIGTERM (faster than the
+    // settle delay below) was reported as `ok: false` by the exit handler —
+    // verified against vendor pin dsh-v0.2.3-alpha.3, where it made every
+    // otherwise-clean deploy "give up" with zero missing modules.
+    let decided
     const killAndFinish = (ok) => {
+      decided = ok
       child.kill('SIGTERM')
       // `combined` is built by async 'data' handlers; reading it synchronously
       // right after kill() can still race a just-flushed final write. A short
@@ -364,7 +412,10 @@ async function bootProbe() {
     child.once('exit', () => {
       clearInterval(poll)
       clearTimeout(ceiling)
-      finish(false) // exited before either signal; extractMissing() may still find evidence
+      // `decided` is set once a terminal line was seen and the kill was ours;
+      // otherwise the boot exited on its own before either signal, and
+      // extractMissing() may still find evidence.
+      finish(decided === true)
     })
   })
   rmSync(scratchHome, { recursive: true, force: true })
@@ -513,11 +564,13 @@ function abandonStaging(reason) {
 async function main() {
   assertReplaceable()
   runDeploy()
+  detachStaging()
   const attempted = new Set()
   for (let round = 0; round < 20; round++) {
     const probe = await bootProbe()
     if (probe.ok) {
       console.log('pnpm-deploy: boot probe passed (no missing-module crash)')
+      assertDetached() // a backfill must not have reintroduced a link back into the checkout
       promote()
       return
     }
@@ -530,7 +583,15 @@ async function main() {
       if (backfill(missing, importedFrom)) progressed = true
       else console.error(`pnpm-deploy: could not backfill "${missing}" — the deployed directory may still boot without it`)
     }
-    if (!progressed) abandonStaging('no new module could be backfilled this round — giving up')
+    if (!progressed) {
+      // With no missing-module evidence at all the summary above is all a
+      // reader gets; the boot's own output is what says why it failed.
+      if (probe.missing.size === 0) {
+        console.error('pnpm-deploy: the boot failed without naming a missing module; its output was:')
+        console.error(probe.output.split('\n').slice(-40).map((line) => `  | ${line}`).join('\n'))
+      }
+      abandonStaging('no new module could be backfilled this round — giving up')
+    }
   }
   abandonStaging('too many boot-probe rounds — giving up')
 }

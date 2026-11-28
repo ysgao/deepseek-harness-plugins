@@ -22,10 +22,42 @@ node scripts/pnpm-deploy.mjs @deepseek-ai/dsh /path/to/prod-engine
 This uses pnpm's own builtin `pnpm deploy` (`--legacy --offline`, `--prod`
 by default) to produce a **standalone, self-contained copy** of the vendor
 CLI at `/path/to/prod-engine` — every dependency is a real file
-(hard-linked from the local content-addressable store), not a symlink back
-into this checkout. Since the vendor submodule is never edited (Article II),
-this is byte-for-byte what deploying pristine `deepseek-ai/deepseek-harness`
-directly would produce.
+(hard-linked from the local content-addressable store, or copied by the
+detach step below), not a symlink back into this checkout. Since the vendor
+submodule is never edited (Article II), this is byte-for-byte what deploying
+pristine `deepseek-ai/deepseek-harness` directly would produce.
+
+**`pnpm deploy` on its own does not give you that.** It writes the vendor's
+`workspace:` libraries (`@deepseek-ai/cosmokit`, `@deepseek-ai/schemastery`,
+a few optional native packages) as symlinks straight back into
+`packages/_vendor/deepseek-harness/vendor/`, and fills pnpm's hoist directory
+(`node_modules/.pnpm/node_modules/`) with links to this repo's own packages.
+At vendor pin `dsh-v0.2.3-alpha.3` that is **265 links** in a deployed engine,
+and the schemastery ones are load-bearing — nearly every vendor package imports
+it, so such an engine cannot boot once this checkout is moved, deleted, or
+switched to another vendor pin. (An earlier version of this document said
+there was a single harmless self-reference. That was wrong.)
+
+So the script runs `scripts/detach-checkout-links.mjs` on the staged tree
+right after `pnpm deploy`, before the boot probe:
+
+- each vendor library a link points at is copied **once**, as real files, into
+  the deployment, and every other link to it becomes a *relative* symlink to
+  that one copy. One copy, not one per link, on purpose: the 171 schemastery
+  links share a single realpath today, so Node loads schemastery once. 171
+  separate copies would be 171 module instances.
+- hoist links that nothing declares a dependency on (this repo's bundles,
+  ~60 vendor workspace members the engine does not install) are removed rather
+  than copied; the boot probe proves nothing needed them.
+- a link that already points at nothing (`dsh-cua-windows`, whose target
+  carries a peer-hash suffix no directory has) is removed.
+- a copied package is taken without its own nested `node_modules` — in the
+  checkout that is a farm of links into its pnpm store — and resolves its
+  dependencies from the deployment's own `node_modules` instead. The script
+  warns if a package has dependencies the deployment does not provide.
+
+A final scan runs before the staged tree is promoted; a deployment that still
+reaches back into this checkout is refused, not installed.
 
 `pnpm deploy`'s own closure computation misses some packages — verified
 here: dozens, all the same shape (a peer dependency satisfied in the source
@@ -49,10 +81,12 @@ node scripts/pnpm-deploy.mjs dsh-plugin-terminal                       /path/to/
 
 Same tool, same guarantee, applied to this repo's own bundle packages
 instead of the vendor engine — each becomes its own standalone directory,
-no dependency on this checkout remaining. Verified here: all four
-(including the optional terminal plugin) deploy cleanly with no backfill
-needed at all — they don't ship a `dsh` CLI, so there's nothing for the
-boot-probe step to exercise on its own; step 3 is their real test.
+no dependency on this checkout remaining. Verified here: they deploy with no
+backfill needed — they don't ship a `dsh` CLI, so there's nothing for the
+boot-probe step to exercise on its own; step 3 is their real test. They go
+through the same detach step as the engine: before it existed, a deployed
+`dsh-plugins-bundle-mcp-connector` carried 82 links into this checkout and
+`dsh-plugins-bundle-workspace-git` 79, despite the "no dependency" claim above.
 
 ### Troubleshooting: `ERR_PNPM_NO_OFFLINE_META` on a fresh real dependency
 
@@ -158,6 +192,39 @@ currently serving needs a restart to take effect, same as any other install
 — see `README.md`'s "An install only reaches a running app on its next
 boot"), so it deliberately isn't automated by this tool the way steps 1–2
 are; do it by hand, or through Settings > Plugins in a running `dsh` Web UI.
+
+### Auditing, and fixing a deployment made before the detach step
+
+Is this directory really independent of the checkout? Ask, rather than assume:
+
+```sh
+node scripts/detach-checkout-links.mjs /path/to/prod-engine --check    # exit 1 if any link points into this checkout
+node scripts/detach-checkout-links.mjs /path/to/prod-engine --dry-run  # what it would change
+node scripts/detach-checkout-links.mjs /path/to/prod-engine            # fix it in place
+```
+
+The in-place form edits only the directory you name, and is idempotent. It is
+how an engine deployed before the detach step existed (the `~/dsh-app` this
+document's examples use was one) is brought up to date without redeploying it.
+A running `dsh` keeps what it already loaded, so restart it afterwards to be
+sure it boots from the new layout. Links that point outside the checkout are
+reported and left alone — they are not this tool's data.
+
+**A standalone engine is not a standalone installation.** The engine
+directory and a profile's plugins are separate things. A profile under
+`~/.dsh/profiles/<name>` lists its bundles in its own `package.json`, and a
+bundle added with `dsh plugin add <path-to-this-checkout's-package>` (or by
+`pnpm run build`'s `install:plugins`) is a `link:` straight into this
+checkout's `packages/**`. Audit a profile the same way:
+
+```sh
+find ~/.dsh/profiles/<name>/node_modules -maxdepth 2 -type l -exec readlink {} \;
+```
+
+Every path that comes back under this checkout is code that a rebuild, a
+branch switch, or a half-finished edit here changes underneath the running
+app. Only steps 2 and 3 make a profile independent: deploy each bundle,
+then `plugin add` the deployed directory.
 
 ### Worked example: share `$DSH_HOME`, use a new profile name, run on another port
 
@@ -277,15 +344,20 @@ correctly `disabled: true` ("patched by dsh-plugins-bundle-workspace-git")
 with its replacement `workspace-enhanced` row present — genuine
 row-replacement composition, not merely an absence of errors.
 
-One residual, low-risk artifact: pnpm's own virtual store keeps one internal
-self-referential symlink (`node_modules/.pnpm/node_modules/<deployed-pkg-
-name>`) pointing back at this checkout for the deployed package itself.
-Nothing that actually runs traverses it — the deployed package's real,
-loaded content is the plain top-level files `pnpm deploy` already wrote
-directly into the target directory — so it does not reintroduce the
-dev-source coupling this tool exists to remove, but it is worth knowing it's
-there if you ever audit a deployed directory for stray references to this
-checkout's path.
+What this does **not** prove is that a deployment is independent of this
+checkout *by default*: before the detach step, `pnpm deploy` left 265 symlinks
+into it, two of them (cosmokit, schemastery) load-bearing — see step 1. That
+was found by auditing a deployed engine rather than trusting this document,
+which previously described the whole matter as one unused self-reference. Use
+the audit commands above on anything you are about to rely on.
+
+Fixed alongside it: the boot probe could report a clean boot as a failure.
+On success it sent the process `SIGTERM` and waited 500 ms to collect output,
+but a process that exits faster than that reached the `exit` handler first,
+which resolved `ok: false` — so a deploy whose boot printed `dsh web: http://…`
+would "give up" with zero missing modules. The probe now keeps the outcome a
+terminal line already decided, and prints the boot's own output when it gives
+up without naming a missing module.
 
 ## Clone-based deploy (`scripts/deploy.mjs`) — a separate host, separate git history
 
