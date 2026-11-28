@@ -49,7 +49,12 @@
  * where the normal dev install already makes M resolvable.
  *
  * Usage:
- *   node scripts/pnpm-deploy.mjs <pnpm-package-name> <target-dir> [--dev]
+ *   node scripts/pnpm-deploy.mjs <pnpm-package-name> <target-dir> [--dev] [--engine <dir>]
+ *
+ * `--engine <dir>` names the deployed `@deepseek-ai/dsh` a *bundle* is
+ * boot-verified against (see below); by default the nearest ancestor of the
+ * target that is one, so `<engine>/plugins/<name>` needs no flag. Deploy the
+ * engine first — replacing it replaces everything under it.
  *
  * `--dev` keeps devDependencies (default: production-only, i.e. `--prod`).
  *
@@ -91,14 +96,28 @@
  * backfills across 10 boot-probe rounds, and then boots clean (a real
  * listening server, `curl` gets a real HTTP response) with zero warnings;
  * each of this repo's own `dsh-plugins-bundle-*` packages (including the
- * optional `dsh-plugin-terminal`) deploys cleanly with no backfill needed
- * at all. Two of those deployed bundles were then `dsh plugin add`ed into a
+ * optional `dsh-plugin-terminal`) deploys, is boot-verified against that
+ * engine and backfilled (see "Bundles" below). Two of those deployed bundles were then `dsh plugin add`ed into a
  * profile booted against the deployed engine above, and confirmed to
  * activate for real: `dsh-plugin-terminal` logs its own "host half active"
  * line, and `dsh-plugins-bundle-workspace-git`'s row-replacement composed
  * correctly (`--dump-config` shows vendor's `ui-workspace` row `disabled:
  * true`, annotated "patched by dsh-plugins-bundle-workspace-git", with the
  * replacement `workspace-enhanced` row present) — not just "didn't crash".
+ *
+ * Bundles. A bundle has no `bin.js` to boot, but it has the same gap as the
+ * engine — `pnpm deploy --legacy` does not install its peer dependencies
+ * (workspace-git needs `@deepseek-ai/dsh-workspace`, `-storage`, …; mcp-connector
+ * `-credentials`; anthropic-subscription `-authorization`) — and in the
+ * checkout those resolve through pnpm's hoist links. An earlier version of this
+ * script did not notice: it never booted a bundle, and the hoist links it left
+ * behind pointed at this checkout, so a "standalone" bundle worked only
+ * because the checkout was still there. So a bundle is verified the way
+ * DEPLOYMENT.md step 3 wires it: seed a scratch profile on a deployed engine,
+ * `plugin add` the staged bundle, boot, and backfill whatever is missing
+ * into the bundle's own `node_modules` with the same loop the engine uses. With
+ * no engine to boot against the script says the bundle was NOT verified and
+ * carries on, because it cannot know.
  *
  * Detaching from this checkout: `pnpm deploy` writes a `workspace:` dependency
  * on a vendor library (`@deepseek-ai/cosmokit`, `@deepseek-ai/schemastery`, a
@@ -117,7 +136,8 @@
  * `pnpm deploy` and before the boot probe: it copies each such target once as
  * real files, points every other link at that one copy (one module instance,
  * as before — not one per link), and drops hoist links nothing depends on. The
- * boot probe then proves the detached tree still starts, and a final scan
+ * boot probe then proves the detached tree still starts (for a bundle, the
+ * engine-backed probe above), and a final scan
  * before promotion refuses to install a deployment that still reaches back
  * into this checkout.
  */
@@ -131,7 +151,7 @@ import { detachCheckoutLinks, scanLinks } from './detach-checkout-links.mjs'
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
 function usage() {
-  console.error('Usage: node scripts/pnpm-deploy.mjs <pnpm-package-name> <target-dir> [--dev]')
+  console.error('Usage: node scripts/pnpm-deploy.mjs <pnpm-package-name> <target-dir> [--dev] [--engine <dir>]')
 }
 
 const [, , pkgName, targetArg, ...rest] = process.argv
@@ -148,6 +168,35 @@ const finalTarget = resolve(process.cwd(), targetArg)
  */
 const target = `${finalTarget}.deploy-staging`
 const prodFlag = rest.includes('--dev') ? [] : ['--prod']
+
+/**
+ * The deployed engine a non-engine package (a bundle) is boot-verified
+ * against: `--engine <dir>`, else the nearest ancestor of the target that is
+ * itself a deployed `@deepseek-ai/dsh` (the documented layout puts bundles at
+ * `<engine>/plugins/<name>`). `null` when there is none.
+ */
+function findEngine() {
+  const isEngine = (dir) => {
+    try {
+      return existsSync(join(dir, 'lib', 'bin.js')) && JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).name === '@deepseek-ai/dsh'
+    } catch {
+      return false
+    }
+  }
+  const flag = rest.indexOf('--engine')
+  if (flag !== -1) {
+    const explicit = resolve(process.cwd(), rest[flag + 1] ?? '')
+    if (!isEngine(explicit)) {
+      console.error(`pnpm-deploy: --engine ${explicit} is not a deployed @deepseek-ai/dsh (no lib/bin.js)`)
+      process.exit(1)
+    }
+    return explicit
+  }
+  for (let dir = dirname(finalTarget); dir !== dirname(dir); dir = dirname(dir)) {
+    if (isEngine(dir)) return dir
+  }
+  return null
+}
 
 /**
  * Refuse a target this script did not produce. A previous deployment of the
@@ -272,7 +321,10 @@ function assertDetached(knownUnhandled = 0) {
  * this tool cannot fix) or names no missing package.
  */
 function diagnoseImport(pkgName) {
-  const probePath = join(target, 'lib', `__pnpm_deploy_diagnose_${Date.now()}.mjs`)
+  // A bundle has no `lib/` of its own; its root resolves through the same
+  // `node_modules` tree its plugins do.
+  const probeDir = existsSync(join(target, 'lib')) ? join(target, 'lib') : target
+  const probePath = join(probeDir, `__pnpm_deploy_diagnose_${Date.now()}.mjs`)
   writeFileSync(probePath, `import(${JSON.stringify(pkgName)}).catch((e) => { console.error(e.message); process.exitCode = 1 })\n`)
   try {
     const res = spawnSync('node', [probePath], { encoding: 'utf8' })
@@ -284,7 +336,8 @@ function diagnoseImport(pkgName) {
 }
 
 /**
- * Boots `<target>/lib/bin.js` against a throwaway `DSH_HOME`/profile just far
+ * Boots `<target>/lib/bin.js` (or, for a bundle, a deployed engine with the
+ * staged bundle added to a scratch profile) against a throwaway `DSH_HOME`/profile just far
  * enough to prove every plugin's static imports resolve, without needing a
  * real model key or a listening port to stay up.
  *
@@ -303,12 +356,37 @@ function diagnoseImport(pkgName) {
  * string> }` (module name -> one example "imported from" path) otherwise.
  */
 async function bootProbe() {
-  const bin = join(target, 'lib', 'bin.js')
-  if (!existsSync(bin)) return { ok: true } // not the CLI package; nothing to boot-probe
+  const ownBin = join(target, 'lib', 'bin.js')
+  const engine = existsSync(ownBin) ? null : findEngine()
+  const bin = existsSync(ownBin) ? ownBin : engine && join(engine, 'lib', 'bin.js')
+  if (!bin) {
+    // Not the CLI, and no engine to load it into. The detach step removed
+    // hoist links it could not prove unused, so say so rather than pass.
+    console.warn(`pnpm-deploy: warning: ${pkgName} was NOT boot-verified — no deployed engine found above ${finalTarget}`)
+    console.warn('  pass --engine <dir> (a deployed @deepseek-ai/dsh); without it a missing dependency only shows up when the bundle is wired in')
+    return { ok: true }
+  }
   const scratchHome = mkdtempSync(join(tmpdir(), 'pnpm-deploy-boot-'))
-  const child = spawn('node', [bin, '--profile', 'probe', '--from-default-profile', 'web', '--port', '0', '--no-open'], {
-    cwd: target,
-    env: { ...process.env, DSH_HOME: scratchHome },
+  const env = { ...process.env, DSH_HOME: scratchHome }
+  let args = [bin, '--profile', 'probe', '--from-default-profile', 'web', '--port', '0', '--no-open']
+  if (engine) {
+    // A bundle is verified the way DEPLOYMENT.md step 3 wires it: seed a
+    // scratch profile from the shipped `web` template, `plugin add` the staged
+    // bundle, boot. The engine is the one it will really run in, so a vendor
+    // package the bundle imports without declaring (a peer-dependency hoist
+    // `pnpm deploy --legacy` does not replicate) fails here, not in service.
+    const run = (extra) => spawnSync('node', [bin, ...extra], { cwd: engine, env, encoding: 'utf8' })
+    const seeded = run(['probe', '--from-default-profile', 'web', '--dump-config'])
+    const added = seeded.status === 0 ? run(['plugin', '--profile', 'probe', 'add', target]) : seeded
+    if (added.status !== 0) {
+      rmSync(scratchHome, { recursive: true, force: true })
+      abandonStaging(`could not wire ${pkgName} into a scratch profile on ${engine}: ${(added.stderr || added.stdout || '').trim().split('\n').pop()}`)
+    }
+    args = [bin, '--profile', 'probe', '--port', '0', '--no-open']
+  }
+  const child = spawn('node', args, {
+    cwd: engine ?? target,
+    env,
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   let combined = ''
@@ -320,7 +398,7 @@ async function bootProbe() {
   })
   /**
    * A fatal boot failure's "Full diagnostics: <path>" log has every failing
-   * plugin's full stack trace. A *non-fatal* "N entries did not activate"
+   * plugin's full stack trace. A *non-fatal* "N entries did not activate" ("1 entry" when there is one)
    * warning (the server still starts and serves) prints neither a
    * diagnostics path nor the underlying error — only `<id> (<package>):
    * failed to import` — so a warning-listed package with no direct
@@ -356,7 +434,7 @@ async function bootProbe() {
   // *definite* terminal signals instead of guessing a fixed duration: the
   // real success line (`dsh web: http://`, printed as soon as the server
   // actually starts listening — no reason to wait any longer once seen) or
-  // any failure signal (`startup failed` / `entries did not activate` /
+  // any failure signal (`startup failed` / `entries did not activate`, or `entry` when singular /
   // `Full diagnostics`). Only past a long last-resort ceiling with neither
   // ever seen does this give up and report failure (empty `missing`) rather
   // than assume success — an honest "something is wrong and this tool
@@ -397,7 +475,11 @@ async function bootProbe() {
       // "warning present" as failure here, regardless of whether the success
       // line has also appeared yet, is what makes the boot-probe loop close
       // those gaps too, not just fatal ones.
-      if (/startup failed|entries did not activate|Full diagnostics:/.test(combined)) {
+      // `entr(?:y|ies)`: dsh pluralises the warning ("1 entry did not
+      // activate"), and a pattern that only knew "entries" passed every boot
+      // with exactly one broken plugin — verified against the
+      // anthropic-subscription bundle's authorization-controller.
+      if (/startup failed|entr(?:y|ies) did not activate|Full diagnostics:/.test(combined)) {
         clearInterval(poll)
         killAndFinish(false)
       } else if (/dsh web: http/.test(combined)) {

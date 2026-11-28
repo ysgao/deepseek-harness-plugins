@@ -48,7 +48,9 @@ right after `pnpm deploy`, before the boot probe:
   separate copies would be 171 module instances.
 - hoist links that nothing declares a dependency on (this repo's bundles,
   ~60 vendor workspace members the engine does not install) are removed rather
-  than copied; the boot probe proves nothing needed them.
+  than copied. For the engine the boot probe proves nothing needed them; for
+  a bundle, see step 2 — there they *were* needed, and removing them
+  unverified broke the bundle.
 - a link that already points at nothing (`dsh-cua-windows`, whose target
   carries a peer-hash suffix no directory has) is removed.
 - a copied package is taken without its own nested `node_modules` — in the
@@ -73,20 +75,37 @@ response, zero warnings.
 ### 2. Deploy each of this repo's own plugin bundles
 
 ```sh
-node scripts/pnpm-deploy.mjs dsh-plugins-bundle-workspace-git          /path/to/bundle-workspace-git
-node scripts/pnpm-deploy.mjs dsh-plugins-bundle-anthropic-subscription /path/to/bundle-anthropic-subscription
-node scripts/pnpm-deploy.mjs dsh-plugins-bundle-mcp-connector          /path/to/bundle-mcp-connector
-node scripts/pnpm-deploy.mjs dsh-plugin-terminal                       /path/to/plugin-terminal  # optional, see README.md
+node scripts/pnpm-deploy.mjs dsh-plugins-bundle-workspace-git          /path/to/prod-engine/plugins/workspace-git
+node scripts/pnpm-deploy.mjs dsh-plugins-bundle-anthropic-subscription /path/to/prod-engine/plugins/anthropic-subscription
+node scripts/pnpm-deploy.mjs dsh-plugins-bundle-mcp-connector          /path/to/prod-engine/plugins/mcp-connector
+node scripts/pnpm-deploy.mjs dsh-plugin-terminal                       /path/to/prod-engine/plugins/terminal  # optional, see README.md
 ```
 
 Same tool, same guarantee, applied to this repo's own bundle packages
 instead of the vendor engine — each becomes its own standalone directory,
-no dependency on this checkout remaining. Verified here: they deploy with no
-backfill needed — they don't ship a `dsh` CLI, so there's nothing for the
-boot-probe step to exercise on its own; step 3 is their real test. They go
-through the same detach step as the engine: before it existed, a deployed
-`dsh-plugins-bundle-mcp-connector` carried 82 links into this checkout and
-`dsh-plugins-bundle-workspace-git` 79, despite the "no dependency" claim above.
+no dependency on this checkout remaining.
+
+**Deploy the engine first, and put the bundles under it** (`<engine>/plugins/
+<name>`). A bundle has no CLI of its own to boot, so the script boot-verifies
+it the way step 3 wires it: it seeds a scratch profile on a deployed engine,
+`plugin add`s the staged bundle, boots, and backfills whatever the boot says is
+missing into the bundle's own `node_modules`. It finds the engine as the
+nearest ancestor of the target that is a deployed `@deepseek-ai/dsh`; elsewhere
+pass `--engine /path/to/prod-engine`. With no engine to boot against it
+warns that the bundle was **not** verified and carries on, since it cannot know.
+Re-deploying the engine replaces everything under it, `plugins/` included, so
+redo step 2 after redoing step 1.
+
+This is not optional polish. `pnpm deploy --legacy` does not install a
+bundle's peer dependencies, and in the checkout those resolve through pnpm's
+hoist links; verified at vendor pin `dsh-v0.2.3-alpha.3`, the backfills are
+`workspace-git` 5 packages (`dsh-workspace`, `dsh-storage`, `dsh-storage-domain`,
+`dsh-native-command`, `dsh-client-ui-sidebar-documentpreview`), `mcp-connector`
+1 (`dsh-credentials`), `anthropic-subscription` 1 (`dsh-authorization`),
+terminal 0. Bundles deployed before the verification existed "worked" only
+because those hoist links still pointed at this checkout — each also carried
+79–82 links into it, despite the "no dependency" claim above — so they were
+never standalone.
 
 ### Troubleshooting: `ERR_PNPM_NO_OFFLINE_META` on a fresh real dependency
 
@@ -171,9 +190,9 @@ both plain directories now — nothing about them is specific to a particular
 `$DSH_HOME`. Add them to any profile the normal way:
 
 ```sh
-/path/to/prod-engine/dsh plugin --profile <name> add /path/to/bundle-workspace-git
-/path/to/prod-engine/dsh plugin --profile <name> add /path/to/bundle-anthropic-subscription
-/path/to/prod-engine/dsh plugin --profile <name> add /path/to/bundle-mcp-connector
+/path/to/prod-engine/dsh plugin --profile <name> add /path/to/prod-engine/plugins/workspace-git
+/path/to/prod-engine/dsh plugin --profile <name> add /path/to/prod-engine/plugins/anthropic-subscription
+/path/to/prod-engine/dsh plugin --profile <name> add /path/to/prod-engine/plugins/mcp-connector
 /path/to/prod-engine/dsh --profile <name>
 ```
 
@@ -369,13 +388,18 @@ was found by auditing a deployed engine rather than trusting this document,
 which previously described the whole matter as one unused self-reference. Use
 the audit commands above on anything you are about to rely on.
 
-Fixed alongside it: the boot probe could report a clean boot as a failure.
+Fixed alongside it, two defects in the boot probe that made it unreliable. First:
+it could report a clean boot as a failure.
 On success it sent the process `SIGTERM` and waited 500 ms to collect output,
 but a process that exits faster than that reached the `exit` handler first,
 which resolved `ok: false` — so a deploy whose boot printed `dsh web: http://…`
 would "give up" with zero missing modules. The probe now keeps the outcome a
 terminal line already decided, and prints the boot's own output when it gives
-up without naming a missing module.
+up without naming a missing module. Second: it matched only "entries did not
+activate", but dsh prints "1 entry did not activate" when exactly one plugin
+fails, so a boot with a single broken plugin passed — which is how
+`anthropic-subscription`'s missing `dsh-authorization` went unseen until a
+combined boot found it.
 
 ## Clone-based deploy (`scripts/deploy.mjs`) — a separate host, separate git history
 
