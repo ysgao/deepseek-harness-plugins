@@ -286,6 +286,24 @@ longer affects what the `webprod`/3081 instance runs; that only changes
 when you re-deploy (step 2 above, rerun) and restart it. The `web` profile
 and whatever's already serving it are untouched throughout.
 
+### A real configuration: a desktop launcher on the deployed engine and the `web` profile
+
+The setup this document's examples came from is the "reuse `web` itself"
+option described in the caveat after this, deliberately: a launcher (`DSH.app`, a Chrome app-mode window) starts
+`~/dsh-app/lib/bin.js --profile web --port 3088` against the real
+`$DSH_HOME` (`~/.dsh`), so it is the same `web` profile as this checkout's
+own `./dsh --profile web`, with every Setting, MCP connector and plugin that
+profile has accumulated. With the detach step, the *engine* in that setup
+no longer depends on this checkout. The profile's plugins still do — they are
+`link:`ed to `packages/**` here — and because the profile is one directory
+shared by both entry points, swapping them for deployed copies would also
+stop this checkout's `./dsh` from seeing live edits to them. That is the
+trade, and it is a fair one to leave as it is provided this checkout is on a
+built `main` (CONSTITUTION.md Article VI) when the app next boots: running
+code is unaffected by edits, and only a boot reads the checkout's state. Take
+the deploy-each-bundle route (steps 2 and 3) when the app has to survive this
+checkout being unusable, moved or wiped.
+
 ### Caveat: a freshly-seeded profile starts blank — reusing `web` itself may be simpler
 
 The worked example above is mechanically sound (verified end-to-end here:

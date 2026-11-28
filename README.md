@@ -197,6 +197,26 @@ doesn't exist yet; pass `DSH_HOME=/some/scratch/dir` before any of the
 commands above to keep a profile out of your real `~/.dsh` while trying
 something out.
 
+### Running apart from this checkout
+
+Everything above runs the app *out of* this checkout, so a rebuild, a branch
+switch, or a half-finished edit here changes what the running app loads on its
+next boot. [`DEPLOYMENT.md`](DEPLOYMENT.md) covers running a copy that does
+not: `node scripts/pnpm-deploy.mjs @deepseek-ai/dsh <dir>` produces a
+standalone engine, with no clone, rebuild or network. Two things from it are
+worth knowing before relying on one:
+
+- A deployed engine is only standalone because `pnpm-deploy.mjs` detaches
+  it afterwards — plain `pnpm deploy` leaves hundreds of symlinks back into
+  this checkout, some of which the engine cannot boot without. Check any
+  deployment with `node scripts/detach-checkout-links.mjs <dir> --check`
+  (`--dry-run` previews, no flag fixes it in place).
+- A standalone engine is not a standalone installation. A profile's plugins
+  are `link:`ed into this checkout unless you also deploy each bundle and
+  `plugin add` the deployed directory, so the profile (`~/.dsh/profiles/<name>`,
+  shared by every engine that runs it) is audited separately; the command is
+  in `DEPLOYMENT.md`.
+
 ## Development workflow
 
 1. **One package, one seam.** Each package corresponds to exactly one thing
@@ -238,6 +258,12 @@ something out.
    typecheck. Run `pnpm run check:parity`, re-fork whatever it names, and
    only then record the new hashes; see `ARCHITECTURE.md`'s "Replacement
    parity" and [`CONSTITUTION.md`](CONSTITUTION.md) Article III–IV.
+
+   A bump does not reach a deployed engine (`DEPLOYMENT.md`) by itself: it
+   keeps the vendor it was deployed from until you rerun `node
+   scripts/pnpm-deploy.mjs @deepseek-ai/dsh <dir>` and restart it. The
+   rerun detaches the result from this checkout automatically and replaces
+   the old tree only after the new one boots.
 
    Move `vendorPin` in `scripts/replacement-parity.json` to the new commit
    **in the same change**. `pnpm run check:vendor` — and therefore the
